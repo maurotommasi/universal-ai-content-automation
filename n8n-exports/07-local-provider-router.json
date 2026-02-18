@@ -1,0 +1,146 @@
+{
+  "name": "07 - Local Provider Router",
+  "description": "Health-checks all local AI services and routes tasks to local or cloud providers based on availability and user preferences.",
+  "nodes": [
+    {
+      "id": "trigger",
+      "name": "Webhook Trigger",
+      "type": "n8n-nodes-base.webhook",
+      "parameters": {
+        "path": "provider-router",
+        "method": "POST"
+      },
+      "note": "Receives: { task_type, prefer_local, priority, payload }"
+    },
+    {
+      "id": "health_check_ollama",
+      "name": "Check Ollama",
+      "type": "n8n-nodes-base.httpRequest",
+      "parameters": {
+        "url": "http://localhost:11434/api/tags",
+        "method": "GET",
+        "options": { "timeout": 3000 }
+      },
+      "continueOnFail": true
+    },
+    {
+      "id": "health_check_comfyui",
+      "name": "Check ComfyUI",
+      "type": "n8n-nodes-base.httpRequest",
+      "parameters": {
+        "url": "http://localhost:8188/system_stats",
+        "method": "GET",
+        "options": { "timeout": 3000 }
+      },
+      "continueOnFail": true
+    },
+    {
+      "id": "health_check_a1111",
+      "name": "Check Automatic1111",
+      "type": "n8n-nodes-base.httpRequest",
+      "parameters": {
+        "url": "http://localhost:7860/sdapi/v1/sd-models",
+        "method": "GET",
+        "options": { "timeout": 3000 }
+      },
+      "continueOnFail": true
+    },
+    {
+      "id": "health_check_wan2",
+      "name": "Check Wan2.1",
+      "type": "n8n-nodes-base.httpRequest",
+      "parameters": {
+        "url": "http://localhost:8085/health",
+        "method": "GET",
+        "options": { "timeout": 3000 }
+      },
+      "continueOnFail": true
+    },
+    {
+      "id": "health_check_lmstudio",
+      "name": "Check LM Studio",
+      "type": "n8n-nodes-base.httpRequest",
+      "parameters": {
+        "url": "http://localhost:1234/v1/models",
+        "method": "GET",
+        "options": { "timeout": 3000 }
+      },
+      "continueOnFail": true
+    },
+    {
+      "id": "build_availability_map",
+      "name": "Build Availability Map",
+      "type": "n8n-nodes-base.code",
+      "parameters": {
+        "jsCode": "// Collect all health check results and build a provider map\nconst ollama = $('Check Ollama').first()?.json?.models?.length > 0;\nconst comfyui = !$('Check ComfyUI').first()?.error;\nconst a1111 = !$('Check Automatic1111').first()?.error;\nconst wan2 = !$('Check Wan2.1').first()?.error;\nconst lmstudio = !$('Check LM Studio').first()?.error;\n\nconst input = $('Webhook Trigger').first().json;\nconst preferLocal = input.prefer_local ?? true;\nconst taskType = input.task_type; // chat | image | video\nconst priority = input.priority ?? 'quality'; // cost | speed | quality | privacy\n\nlet chosen = {};\n\nif (taskType === 'chat') {\n  if (preferLocal && ollama) {\n    chosen = { provider: 'local/ollama', endpoint: 'http://localhost:11434/api/generate', model: 'llama3.2' };\n  } else if (preferLocal && lmstudio) {\n    chosen = { provider: 'local/lmstudio', endpoint: 'http://localhost:1234/v1/chat/completions', model: 'local-model' };\n  } else {\n    chosen = { provider: 'cloud/claude', endpoint: 'anthropic', model: 'claude-opus-4-6' };\n  }\n}\n\nif (taskType === 'image') {\n  if (preferLocal && comfyui) {\n    chosen = { provider: 'local/comfyui', endpoint: 'http://localhost:8188/prompt', model: 'sdxl' };\n  } else if (preferLocal && a1111) {\n    chosen = { provider: 'local/automatic1111', endpoint: 'http://localhost:7860/sdapi/v1/txt2img', model: 'sdxl' };\n  } else {\n    chosen = { provider: 'cloud/higgsfield', endpoint: 'higgsfield_api', model: 'higgsfield-v1' };\n  }\n}\n\nif (taskType === 'video') {\n  if (preferLocal && wan2) {\n    chosen = { provider: 'local/wan2', endpoint: 'http://localhost:8085/generate', model: 'wan2.1-14b' };\n  } else if (preferLocal && comfyui) {\n    chosen = { provider: 'local/comfyui_animatediff', endpoint: 'http://localhost:8188/prompt', model: 'animatediff' };\n  } else {\n    chosen = { provider: 'cloud/seedance', endpoint: 'seedance_api', model: 'seedance-v1' };\n  }\n}\n\nreturn [{ json: { chosen, availability: { ollama, comfyui, a1111, wan2, lmstudio }, original_payload: input.payload } }];"
+      }
+    },
+    {
+      "id": "route_to_provider",
+      "name": "Route to Provider",
+      "type": "n8n-nodes-base.switch",
+      "parameters": {
+        "dataType": "string",
+        "value1": "={{ $json.chosen.provider.split('/')[0] }}",
+        "rules": {
+          "rules": [
+            { "value2": "local", "output": 0 },
+            { "value2": "cloud", "output": 1 }
+          ]
+        }
+      }
+    },
+    {
+      "id": "local_executor",
+      "name": "Execute Local Provider",
+      "type": "n8n-nodes-base.httpRequest",
+      "parameters": {
+        "url": "={{ $json.chosen.endpoint }}",
+        "method": "POST",
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            { "name": "model", "value": "={{ $json.chosen.model }}" },
+            { "name": "prompt", "value": "={{ $json.original_payload.prompt }}" }
+          ]
+        }
+      }
+    },
+    {
+      "id": "cloud_executor",
+      "name": "Execute Cloud Provider (Claude)",
+      "type": "n8n-nodes-base.anthropic",
+      "parameters": {
+        "model": "claude-opus-4-6",
+        "messages": {
+          "values": [
+            { "role": "user", "content": "={{ $json.original_payload.prompt }}" }
+          ]
+        }
+      }
+    },
+    {
+      "id": "respond",
+      "name": "Return Result",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "parameters": {
+        "responseBody": "={{ JSON.stringify($json) }}"
+      }
+    }
+  ],
+  "connections": {
+    "Webhook Trigger": { "main": [["Check Ollama", "Check ComfyUI", "Check Automatic1111", "Check Wan2.1", "Check LM Studio"]] },
+    "Check Ollama": { "main": [["Build Availability Map"]] },
+    "Check ComfyUI": { "main": [["Build Availability Map"]] },
+    "Check Automatic1111": { "main": [["Build Availability Map"]] },
+    "Check Wan2.1": { "main": [["Build Availability Map"]] },
+    "Check LM Studio": { "main": [["Build Availability Map"]] },
+    "Build Availability Map": { "main": [["Route to Provider"]] },
+    "Route to Provider": { "main": [["Execute Local Provider"], ["Execute Cloud Provider (Claude)"]] },
+    "Execute Local Provider": { "main": [["Return Result"]] },
+    "Execute Cloud Provider (Claude)": { "main": [["Return Result"]] }
+  },
+  "settings": {
+    "errorWorkflow": "error-handler"
+  }
+}

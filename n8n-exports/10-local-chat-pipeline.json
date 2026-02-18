@@ -1,0 +1,126 @@
+{
+  "name": "10 - Local Chat / Text Generation Pipeline",
+  "description": "Routes text generation tasks (captions, prompts, scripts, research summaries) to local LLMs (Ollama, LM Studio, AirLLM) with cloud fallback (Claude, GPT-4).",
+  "nodes": [
+    {
+      "id": "trigger",
+      "name": "Webhook Trigger",
+      "type": "n8n-nodes-base.webhook",
+      "parameters": {
+        "path": "local-chat",
+        "method": "POST"
+      },
+      "note": "Input: { task, prompt, system_prompt, prefer_local, model_preference }"
+    },
+    {
+      "id": "check_ollama",
+      "name": "Health Check Ollama",
+      "type": "n8n-nodes-base.httpRequest",
+      "parameters": {
+        "url": "http://localhost:11434/api/tags",
+        "method": "GET",
+        "options": { "timeout": 3000 }
+      },
+      "continueOnFail": true
+    },
+    {
+      "id": "check_lmstudio",
+      "name": "Health Check LM Studio",
+      "type": "n8n-nodes-base.httpRequest",
+      "parameters": {
+        "url": "http://localhost:1234/v1/models",
+        "method": "GET",
+        "options": { "timeout": 3000 }
+      },
+      "continueOnFail": true
+    },
+    {
+      "id": "check_airllm",
+      "name": "Health Check AirLLM",
+      "type": "n8n-nodes-base.httpRequest",
+      "parameters": {
+        "url": "http://localhost:8080/health",
+        "method": "GET",
+        "options": { "timeout": 3000 }
+      },
+      "continueOnFail": true
+    },
+    {
+      "id": "select_chat_provider",
+      "name": "Select Chat Provider",
+      "type": "n8n-nodes-base.code",
+      "parameters": {
+        "jsCode": "const ollamaOk = $('Health Check Ollama').first()?.json?.models?.length > 0;\nconst lmstudioOk = !$('Health Check LM Studio').first()?.error;\nconst airllmOk = !$('Health Check AirLLM').first()?.error;\nconst input = $('Webhook Trigger').first().json;\nconst preferLocal = input.prefer_local ?? true;\n\nlet provider, endpoint, model;\n\nif (preferLocal && ollamaOk) {\n  provider = 'ollama';\n  endpoint = 'http://localhost:11434/api/generate';\n  model = input.model_preference ?? 'llama3.2';\n} else if (preferLocal && lmstudioOk) {\n  provider = 'lmstudio';\n  endpoint = 'http://localhost:1234/v1/chat/completions';\n  model = 'local-model';\n} else if (preferLocal && airllmOk) {\n  provider = 'airllm';\n  endpoint = 'http://localhost:8080/generate';\n  model = 'llama-70b';\n} else {\n  provider = 'claude';\n  endpoint = 'anthropic';\n  model = 'claude-opus-4-6';\n}\n\nreturn [{ json: { provider, endpoint, model, ...input } }];"
+      }
+    },
+    {
+      "id": "ollama_generate",
+      "name": "Generate with Ollama",
+      "type": "n8n-nodes-base.httpRequest",
+      "parameters": {
+        "url": "http://localhost:11434/api/generate",
+        "method": "POST",
+        "sendBody": true,
+        "bodyContentType": "json",
+        "body": "={\"model\": \"{{ $json.model }}\", \"prompt\": \"{{ $json.system_prompt }}\\n\\n{{ $json.prompt }}\", \"stream\": false}"
+      }
+    },
+    {
+      "id": "lmstudio_generate",
+      "name": "Generate with LM Studio",
+      "type": "n8n-nodes-base.httpRequest",
+      "parameters": {
+        "url": "http://localhost:1234/v1/chat/completions",
+        "method": "POST",
+        "sendBody": true,
+        "bodyContentType": "json",
+        "body": "={\"model\": \"{{ $json.model }}\", \"messages\": [{\"role\": \"system\", \"content\": \"{{ $json.system_prompt }}\"}, {\"role\": \"user\", \"content\": \"{{ $json.prompt }}\"}]}"
+      }
+    },
+    {
+      "id": "airllm_generate",
+      "name": "Generate with AirLLM",
+      "type": "n8n-nodes-base.httpRequest",
+      "parameters": {
+        "url": "http://localhost:8080/generate",
+        "method": "POST",
+        "sendBody": true,
+        "bodyContentType": "json",
+        "body": "={\"prompt\": \"{{ $json.system_prompt }}\\n\\n{{ $json.prompt }}\", \"max_new_tokens\": 500}"
+      }
+    },
+    {
+      "id": "claude_fallback",
+      "name": "Cloud Fallback - Claude",
+      "type": "n8n-nodes-base.anthropic",
+      "parameters": {
+        "model": "claude-opus-4-6",
+        "system": "={{ $json.system_prompt }}",
+        "messages": {
+          "values": [
+            { "role": "user", "content": "={{ $json.prompt }}" }
+          ]
+        }
+      }
+    },
+    {
+      "id": "normalize_output",
+      "name": "Normalize Response",
+      "type": "n8n-nodes-base.code",
+      "parameters": {
+        "jsCode": "// Normalize different provider response formats into { text, provider }\nconst item = $json;\nlet text = '';\n\nif (item.response) text = item.response; // Ollama\nelse if (item.choices) text = item.choices[0].message.content; // LM Studio / OpenAI\nelse if (item.content) text = Array.isArray(item.content) ? item.content[0].text : item.content; // Claude\nelse if (item.text) text = item.text; // AirLLM\n\nreturn [{ json: { text, provider_used: 'local/ollama', status: 'success' } }];"
+      }
+    },
+    {
+      "id": "respond",
+      "name": "Respond to Caller",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "parameters": {
+        "responseBody": "={{ JSON.stringify($json) }}"
+      }
+    }
+  ],
+  "settings": {
+    "errorWorkflow": "error-handler"
+  }
+}

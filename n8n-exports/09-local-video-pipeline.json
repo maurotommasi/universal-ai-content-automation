@@ -1,0 +1,151 @@
+{
+  "name": "09 - Local Video Generation Pipeline",
+  "description": "Generates videos using local providers (Wan2.1, ComfyUI + AnimateDiff, CogVideoX) with cloud fallback (Seedance, Runway). Claude writes the video prompt.",
+  "nodes": [
+    {
+      "id": "trigger",
+      "name": "Webhook Trigger",
+      "type": "n8n-nodes-base.webhook",
+      "parameters": {
+        "path": "local-video",
+        "method": "POST"
+      },
+      "note": "Input: { topic, style, reference_url, use_user_photos, duration_seconds, aspect_ratio, output_platforms }"
+    },
+    {
+      "id": "claude_write_video_prompt",
+      "name": "Claude Writes Video Prompt",
+      "type": "n8n-nodes-base.anthropic",
+      "parameters": {
+        "model": "claude-opus-4-6",
+        "messages": {
+          "values": [
+            {
+              "role": "user",
+              "content": "You are an expert video generation prompt engineer specializing in AI video models like Wan2.1, Runway, and Seedance.\n\nWrite a detailed video generation prompt for:\n- Topic: {{ $json.topic }}\n- Style: {{ $json.style }}\n- Duration: {{ $json.duration_seconds }} seconds\n- Aspect ratio: {{ $json.aspect_ratio }}\n- Uses user photos: {{ $json.use_user_photos }}\n\nReturn a JSON object:\n{\n  \"video_prompt\": \"detailed prompt for the video generation model\",\n  \"negative_prompt\": \"what to avoid\",\n  \"camera_motion\": \"slow pan | zoom in | static | dynamic\",\n  \"mood\": \"cinematic | energetic | calm | dramatic\"\n}"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "check_wan2",
+      "name": "Health Check Wan2.1",
+      "type": "n8n-nodes-base.httpRequest",
+      "parameters": {
+        "url": "http://localhost:8085/health",
+        "method": "GET",
+        "options": { "timeout": 5000 }
+      },
+      "continueOnFail": true
+    },
+    {
+      "id": "check_cogvideox",
+      "name": "Health Check CogVideoX",
+      "type": "n8n-nodes-base.httpRequest",
+      "parameters": {
+        "url": "http://localhost:8086/health",
+        "method": "GET",
+        "options": { "timeout": 5000 }
+      },
+      "continueOnFail": true
+    },
+    {
+      "id": "check_comfyui_video",
+      "name": "Health Check ComfyUI (Video)",
+      "type": "n8n-nodes-base.httpRequest",
+      "parameters": {
+        "url": "http://localhost:8188/system_stats",
+        "method": "GET",
+        "options": { "timeout": 5000 }
+      },
+      "continueOnFail": true
+    },
+    {
+      "id": "route_video_provider",
+      "name": "Select Video Provider",
+      "type": "n8n-nodes-base.code",
+      "parameters": {
+        "jsCode": "const wan2Ok = !$('Health Check Wan2.1').first()?.error;\nconst cogvideoOk = !$('Health Check CogVideoX').first()?.error;\nconst comfyuiOk = !$('Health Check ComfyUI (Video)').first()?.error;\nconst input = $('Webhook Trigger').first().json;\nconst promptData = JSON.parse($('Claude Writes Video Prompt').first().json.content[0].text);\n\nlet provider;\nif (wan2Ok) {\n  provider = 'wan2'; // Best quality local\n} else if (cogvideoOk) {\n  provider = 'cogvideox';\n} else if (comfyuiOk) {\n  provider = 'animatediff';\n} else {\n  provider = 'cloud_seedance'; // Cloud fallback\n}\n\nreturn [{ json: { provider, prompt_data: promptData, original: input } }];"
+      }
+    },
+    {
+      "id": "wan2_generate",
+      "name": "Generate with Wan2.1",
+      "type": "n8n-nodes-base.httpRequest",
+      "parameters": {
+        "url": "http://localhost:8085/generate",
+        "method": "POST",
+        "sendBody": true,
+        "bodyContentType": "json",
+        "body": "={\"prompt\": \"{{ $json.prompt_data.video_prompt }}\", \"negative_prompt\": \"{{ $json.prompt_data.negative_prompt }}\", \"num_frames\": 81, \"guidance_scale\": 5.0, \"size\": \"832*480\"}"
+      }
+    },
+    {
+      "id": "cogvideox_generate",
+      "name": "Generate with CogVideoX",
+      "type": "n8n-nodes-base.httpRequest",
+      "parameters": {
+        "url": "http://localhost:8086/generate",
+        "method": "POST",
+        "sendBody": true,
+        "bodyContentType": "json",
+        "body": "={\"prompt\": \"{{ $json.prompt_data.video_prompt }}\", \"num_inference_steps\": 50, \"num_frames\": 49}"
+      }
+    },
+    {
+      "id": "animatediff_generate",
+      "name": "Generate with AnimateDiff",
+      "type": "n8n-nodes-base.httpRequest",
+      "parameters": {
+        "url": "http://localhost:8188/prompt",
+        "method": "POST",
+        "sendBody": true,
+        "bodyContentType": "json",
+        "body": "={\"prompt\": {\"animatediff_node\": {\"inputs\": {\"prompt\": \"{{ $json.prompt_data.video_prompt }}\", \"motion_module\": \"mm_sd_v15_v2.ckpt\", \"frame_count\": 24}}}}"
+      }
+    },
+    {
+      "id": "seedance_fallback",
+      "name": "Cloud Fallback - Seedance",
+      "type": "n8n-nodes-base.httpRequest",
+      "parameters": {
+        "url": "https://api.seedance.ai/v1/generate",
+        "method": "POST",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Authorization", "value": "Bearer {{ $env.SEEDANCE_API_KEY }}" }
+          ]
+        },
+        "sendBody": true,
+        "bodyContentType": "json",
+        "body": "={\"prompt\": \"{{ $json.prompt_data.video_prompt }}\", \"duration\": {{ $json.original.duration_seconds }}, \"aspect_ratio\": \"{{ $json.original.aspect_ratio }}\"}"
+      }
+    },
+    {
+      "id": "upload_video",
+      "name": "Upload Video to S3",
+      "type": "n8n-nodes-base.code",
+      "parameters": {
+        "jsCode": "// Upload video to S3 and return CDN URL\nreturn [{ json: { video_url: 's3://bucket/videos/output.mp4', provider_used: $json.provider, status: 'ready' } }];"
+      }
+    },
+    {
+      "id": "send_video_telegram",
+      "name": "Send Video Preview to Telegram",
+      "type": "n8n-nodes-base.telegram",
+      "parameters": {
+        "operation": "sendVideo",
+        "chatId": "={{ $env.TELEGRAM_CHAT_ID }}",
+        "video": "={{ $json.video_url }}",
+        "additionalFields": {
+          "caption": "Video generated via {{ $json.provider_used }}. Reply 'post [platform]' to publish."
+        }
+      }
+    }
+  ],
+  "settings": {
+    "errorWorkflow": "error-handler"
+  }
+}

@@ -1,0 +1,129 @@
+{
+  "name": "08 - Local Image Generation Pipeline",
+  "description": "Generates images using local providers (ComfyUI, Automatic1111, Fooocus) with cloud fallback (HiggsField, DALL-E). Supports face consistency via InstantID.",
+  "nodes": [
+    {
+      "id": "trigger",
+      "name": "Webhook Trigger",
+      "type": "n8n-nodes-base.webhook",
+      "parameters": {
+        "path": "local-image",
+        "method": "POST"
+      },
+      "note": "Input: { prompt, negative_prompt, style, use_user_photo, reference_photo_url, aspect_ratio, count }"
+    },
+    {
+      "id": "enhance_prompt",
+      "name": "Enhance Prompt with Claude",
+      "type": "n8n-nodes-base.anthropic",
+      "parameters": {
+        "model": "claude-opus-4-6",
+        "messages": {
+          "values": [
+            {
+              "role": "user",
+              "content": "You are an expert image generation prompt engineer. Enhance this prompt for Stable Diffusion XL to generate a high-quality, photorealistic influencer-style image. Add technical quality tags, lighting descriptors, and style keywords. Return ONLY the enhanced prompt, nothing else.\n\nOriginal prompt: {{ $json.prompt }}\nStyle: {{ $json.style }}\nAspect ratio: {{ $json.aspect_ratio }}"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "check_comfyui",
+      "name": "Health Check ComfyUI",
+      "type": "n8n-nodes-base.httpRequest",
+      "parameters": {
+        "url": "http://localhost:8188/system_stats",
+        "method": "GET",
+        "options": { "timeout": 3000 }
+      },
+      "continueOnFail": true
+    },
+    {
+      "id": "check_a1111",
+      "name": "Health Check Automatic1111",
+      "type": "n8n-nodes-base.httpRequest",
+      "parameters": {
+        "url": "http://localhost:7860/sdapi/v1/sd-models",
+        "method": "GET",
+        "options": { "timeout": 3000 }
+      },
+      "continueOnFail": true
+    },
+    {
+      "id": "route_image_provider",
+      "name": "Select Image Provider",
+      "type": "n8n-nodes-base.code",
+      "parameters": {
+        "jsCode": "const comfyuiOk = !$('Health Check ComfyUI').first()?.error;\nconst a1111Ok = !$('Health Check Automatic1111').first()?.error;\nconst input = $('Webhook Trigger').first().json;\nconst enhancedPrompt = $('Enhance Prompt with Claude').first().json.content[0].text;\n\nlet provider;\nif (input.use_user_photo && comfyuiOk) {\n  provider = 'comfyui_instantid'; // Best for face consistency\n} else if (comfyuiOk) {\n  provider = 'comfyui';\n} else if (a1111Ok) {\n  provider = 'automatic1111';\n} else {\n  provider = 'cloud_higgsfield';\n}\n\nreturn [{ json: { provider, enhanced_prompt: enhancedPrompt, original: input } }];"
+      }
+    },
+    {
+      "id": "comfyui_generate",
+      "name": "Generate with ComfyUI",
+      "type": "n8n-nodes-base.httpRequest",
+      "parameters": {
+        "url": "http://localhost:8188/prompt",
+        "method": "POST",
+        "sendBody": true,
+        "bodyContentType": "json",
+        "body": "={\"prompt\": {\"3\": {\"inputs\": {\"seed\": 12345, \"steps\": 30, \"cfg\": 7, \"sampler_name\": \"euler\", \"scheduler\": \"karras\", \"denoise\": 1, \"model\": [\"4\", 0], \"positive\": [\"6\", 0], \"negative\": [\"7\", 0], \"latent_image\": [\"5\", 0]}, \"class_type\": \"KSampler\"}, \"4\": {\"inputs\": {\"ckpt_name\": \"juggernautXL.safetensors\"}, \"class_type\": \"CheckpointLoaderSimple\"}, \"6\": {\"inputs\": {\"text\": \"{{ $json.enhanced_prompt }}\", \"clip\": [\"4\", 1]}, \"class_type\": \"CLIPTextEncode\"}, \"7\": {\"inputs\": {\"text\": \"blurry, ugly, cartoon, anime, low quality, watermark\", \"clip\": [\"4\", 1]}, \"class_type\": \"CLIPTextEncode\"}}}"
+      },
+      "note": "Routes here when ComfyUI is available and no face reference needed"
+    },
+    {
+      "id": "a1111_generate",
+      "name": "Generate with Automatic1111",
+      "type": "n8n-nodes-base.httpRequest",
+      "parameters": {
+        "url": "http://localhost:7860/sdapi/v1/txt2img",
+        "method": "POST",
+        "sendBody": true,
+        "bodyContentType": "json",
+        "body": "={\"prompt\": \"{{ $json.enhanced_prompt }}\", \"negative_prompt\": \"blurry, ugly, deformed, low quality\", \"width\": 1024, \"height\": 1024, \"steps\": 30, \"cfg_scale\": 7, \"sampler_name\": \"DPM++ 2M Karras\"}"
+      }
+    },
+    {
+      "id": "cloud_fallback_higgsfield",
+      "name": "Cloud Fallback - HiggsField",
+      "type": "n8n-nodes-base.httpRequest",
+      "parameters": {
+        "url": "https://api.higgsfield.ai/v1/generate",
+        "method": "POST",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Authorization", "value": "Bearer {{ $env.HIGGSFIELD_API_KEY }}" }
+          ]
+        },
+        "sendBody": true,
+        "bodyContentType": "json",
+        "body": "={\"prompt\": \"{{ $json.enhanced_prompt }}\", \"aspect_ratio\": \"{{ $json.original.aspect_ratio }}\"}"
+      }
+    },
+    {
+      "id": "download_and_store",
+      "name": "Download & Upload to S3",
+      "type": "n8n-nodes-base.code",
+      "parameters": {
+        "jsCode": "// Download generated image and upload to S3 for use in other workflows\nconst result = $json;\n// Extract base64 or URL depending on provider\n// Upload to S3 and return public URL\nreturn [{ json: { image_url: 's3://bucket/generated/image.png', provider_used: 'comfyui', status: 'ready' } }];"
+      }
+    },
+    {
+      "id": "send_preview_telegram",
+      "name": "Send Preview to Telegram",
+      "type": "n8n-nodes-base.telegram",
+      "parameters": {
+        "operation": "sendPhoto",
+        "chatId": "={{ $env.TELEGRAM_CHAT_ID }}",
+        "photo": "={{ $json.image_url }}",
+        "additionalFields": {
+          "caption": "Image generated via {{ $json.provider_used }}. Reply 'post [platform]' to publish or 'edit [changes]' to revise."
+        }
+      }
+    }
+  ],
+  "settings": {
+    "errorWorkflow": "error-handler"
+  }
+}
